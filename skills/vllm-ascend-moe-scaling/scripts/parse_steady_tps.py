@@ -84,10 +84,10 @@ def parse_client_log(path: str, min_nt: int = 256, num_cards: int = 1) -> List[d
                     records.append({
                         "Q": float(obj["output_throughput"]) / max(1, num_cards),
                         "nt": nt_est,
-                        "tail": 0.0,
+                        "tail": None,
                         "failed": int(obj.get("failed", 0)),
-                        "preemptions_delta": 0.0,
-                        "prefix_cache_hits_delta": 0.0,
+                        "preemptions_delta": None,
+                        "prefix_cache_hits_delta": None,
                     })
                 return records
         except json.JSONDecodeError:
@@ -115,12 +115,17 @@ def main() -> None:
     ap.add_argument("--max-cv", type=float, default=1.5, help="Maximum allowed multi-seed CV%% gate (default: 1.5)")
     args = ap.parse_args()
 
+    if not args.server_log and not args.client_log:
+        ap.error("Provide at least one --server-log or --client-log.")
+
     all_steady: List[float] = []
+    per_log_steady: List[float] = []
     gates_ok = True
     for sp in args.server_log:
         core, info = parse_server_log(sp, args.b_local)
         all_steady.extend(core)
         if core:
+            per_log_steady.append(info["mean"])
             t_step = args.b_local * 1e6 / info["mean"]
             print(
                 f"[SERVER] {sp} | Q_steady={info['mean']:.2f} tok/s/card (median={info['median']:.2f}, "
@@ -133,12 +138,16 @@ def main() -> None:
             )
             gates_ok = False
 
-    if len(args.server_log) > 1 and all_steady:
-        mean_all = statistics.mean(all_steady)
+    if len(per_log_steady) > 1:
+        mean_all = statistics.mean(per_log_steady)
+        steady_cv = statistics.stdev(per_log_steady) / mean_all * 100.0
         print(
-            f"[COMBINED STEADY] Q_steady={mean_all:.2f} tok/s/card (n={len(all_steady)}, "
-            f"T_step={args.b_local * 1e6 / mean_all:.1f} us)"
+            f"[COMBINED STEADY] logs={len(per_log_steady)} | Q_steady={mean_all:.2f} tok/s/card "
+            f"(CV={steady_cv:.2f}%, T_step={args.b_local * 1e6 / mean_all:.1f} us)"
         )
+        if steady_cv > args.max_cv:
+            print(f"  [GATE FAIL] Multi-log Q_steady CV ({steady_cv:.2f}%) > {args.max_cv:.2f}%!")
+            gates_ok = False
 
     if args.client_log:
         recs = []
@@ -149,35 +158,37 @@ def main() -> None:
             gates_ok = False
         else:
             qs = [float(r["Q"]) for r in recs]
-            tails = [float(r.get("tail", 0.0)) for r in recs]
+            tails = [float(r["tail"]) for r in recs if r.get("tail") is not None]
             fails = sum(int(r.get("failed", 0)) for r in recs)
-            preempts = sum(float(r.get("preemptions_delta", 0.0)) for r in recs)
-            cache_hits = sum(float(r.get("prefix_cache_hits_delta", 0.0)) for r in recs)
+            preempt_vals = [float(r["preemptions_delta"]) for r in recs if r.get("preemptions_delta") is not None]
+            cache_vals = [float(r["prefix_cache_hits_delta"]) for r in recs if r.get("prefix_cache_hits_delta") is not None]
             mean_q = statistics.mean(qs)
             cv = (statistics.stdev(qs) / mean_q * 100.0) if len(qs) > 1 else 0.0
-            max_tail = max(tails) * 100.0
+            tail_str = f"{max(tails) * 100.0:.3f}%" if tails else "UNKNOWN"
+            preempt_str = f"{sum(preempt_vals):.0f}" if preempt_vals else "UNKNOWN"
+            cache_str = f"{sum(cache_vals):.0f}" if cache_vals else "UNKNOWN"
             print(
                 f"[CLIENT] seeds={len(recs)} | Q_E2E={mean_q:.2f} tok/s/card "
-                f"({[round(x, 2) for x in qs]}, CV={cv:.2f}%) | max_tail={max_tail:.3f}% | "
-                f"failed={fails} | preempt={preempts:.0f} | cache_hits={cache_hits:.0f}"
+                f"({[round(x, 2) for x in qs]}, CV={cv:.2f}%) | max_tail={tail_str} | "
+                f"failed={fails} | preempt={preempt_str} | cache_hits={cache_str}"
             )
             if fails > 0:
                 print("  [GATE FAIL] Non-zero failed requests detected!")
                 gates_ok = False
-            if preempts > 0:
+            if preempt_vals and sum(preempt_vals) > 0:
                 print("  [GATE FAIL] Non-zero KV preemptions detected! Lower --gpu-memory-utilization / check KV headroom.")
                 gates_ok = False
-            if cache_hits > 0:
+            if cache_vals and sum(cache_vals) > 0:
                 print("  [GATE FAIL] Prefix cache hits detected! Pass --no-enable-prefix-caching.")
                 gates_ok = False
-            if max_tail > 5.0:
+            if tails and max(tails) * 100.0 > 5.0:
                 print(
                     "  [GATE FAIL] Severe tail spread (>5%)! Likely SO_REUSEPORT multi-API-server DP imbalance. "
                     "Re-run with --api-server-count 1."
                 )
                 gates_ok = False
             if cv > args.max_cv:
-                print(f"  [GATE FAIL] Multi-seed CV ({cv:.2f}%) > {args.max_cv:.2f}%; check background NPU contention or thermal throttling.")
+                print(f"  [GATE FAIL] Multi-seed E2E CV ({cv:.2f}%) > {args.max_cv:.2f}%; check background NPU contention or thermal throttling.")
                 gates_ok = False
 
     if gates_ok:

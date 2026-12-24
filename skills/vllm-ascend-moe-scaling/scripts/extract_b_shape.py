@@ -133,7 +133,7 @@ def ols_fit(xs: List[float], ys: List[float]) -> Tuple[float, float, float]:
     cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
     slope = cov / vx if vx > 0 else 0.0
     intercept = my - slope * mx
-    r2 = (cov * cov) / (vx * vy) if (vx > 0 and vy > 0) else 1.0
+    r2 = (cov * cov) / (vx * vy) if (vx > 0 and vy > 0) else float("nan")
     return slope, intercept, r2
 
 
@@ -161,8 +161,12 @@ def extract_b_shape(
             with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                 reader = csv.DictReader(f)
                 cols = set(reader.fieldnames or [])
-                op_col = "Type" if "Type" in cols else "OP Type"
-                dur_col = "Duration(us)" if "Duration(us)" in cols else "Task Duration(us)"
+                op_col = "Type" if "Type" in cols else ("OP Type" if "OP Type" in cols else None)
+                dur_col = "Duration(us)" if "Duration(us)" in cols else ("Task Duration(us)" if "Task Duration(us)" in cols else None)
+                if not op_col or not dur_col or "Input Shapes" not in cols or "Output Shapes" not in cols:
+                    raise ValueError(
+                        f"Missing required Profiling CSV columns in {fp} (found: {sorted(cols)})."
+                    )
                 for row in reader:
                     op = (row.get(op_col) or "").strip()
                     if not op:
@@ -182,6 +186,8 @@ def extract_b_shape(
                     agg[key][1] += 1.0
         nr = float(len(csvs))
         csv_counts[dp] = len(csvs)
+        if not agg:
+            raise ValueError(f"0 valid operator rows parsed from DP={dp} CSVs: {csvs}")
         raw_per_rank[dp] = {k: (v[0] / nr, v[1] / nr) for k, v in agg.items()}
 
     # Auto-normalize relative step counts across DP scales using shape-invariant ops
@@ -291,6 +297,10 @@ def extract_b_shape(
         s_out = format_shape_tuple(tmpl[1])
         print(f"{op:30s} | {cnts[0]:5.1f} | {d_str:>28s} | {slope:+7.2f} us/c | {s_in} -> {s_out}")
 
+    if not local_ops:
+        raise RuntimeError(
+            "0 LOCAL_LINEAR operators matched across DP scales; check CSV shapes, step counts, or --extra-exclude."
+        )
     b_shape, _, r2_tot = ols_fit([float(d) for d in dps], totals)
     print("-" * 112)
     t_str = " -> ".join(f"{t:7.1f}" for t in totals)
@@ -331,6 +341,8 @@ def run_prediction(
     cv_max: float = 0.0,
     seeds: int = 3,
 ) -> None:
+    if not (n_prev < n_max and q_prev > 0 and q_max > 0 and b_local > 0):
+        raise ValueError(f"Invalid prediction inputs: n_prev={n_prev}, n_max={n_max}, q_prev={q_prev}, q_max={q_max}, b_local={b_local}")
     t_prev = b_local * 1e6 / q_prev
     t_max = b_local * 1e6 / q_max
     f = lambda n: math.sqrt(math.log(n))
@@ -343,28 +355,26 @@ def run_prediction(
           f"R{n_max}={q_max:.2f} tok/s/card (T={t_max:.1f} us)")
     print(f"  Params: b_shape = {b_shape:.2f} us/card | a = {a:.1f} us/unit-sqrt(ln N)")
     has_band = (cv_prev > 0.0 or cv_max > 0.0) and seeds > 0
-    hdr_band = " | {'1-SE Band':>12s}" if has_band else ""
-    print(f"\n  {'Target N':>8s} | {'dT_straggler':>13s} | {'dT_linear':>11s} | {'T_pred (us)':>12s} | {'Q_pred (tok/s/c)':>16s} | {'Cluster TPS':>12s}" + (" |    1-SE Band" if has_band else ""))
-    print("  " + "-" * (101 if has_band else 86))
+    print(f"\n  {'Target N':>8s} | {'dT_straggler':>13s} | {'dT_linear':>11s} | {'T_pred (us)':>12s} | {'Q_pred (tok/s/c)':>16s} | {'Cluster TPS':>12s}" + (" |  1-SE (indep)" if has_band else ""))
+    print("  " + "-" * (102 if has_band else 86))
     se_prev = (cv_prev / 100.0) / math.sqrt(seeds) if has_band else 0.0
     se_max = (cv_max / 100.0) / math.sqrt(seeds) if has_band else 0.0
     for nt in targets:
+        if nt <= n_max:
+            raise ValueError(f"Target N={nt} must be larger than n_max={n_max}")
+        lam = (f(nt) - f(n_max)) / df_fit
         d_str = a * (f(nt) - f(n_max))
         d_lin = b_shape * (nt - n_max)
         t_pred = t_max + d_str + d_lin
+        if t_pred <= 0:
+            raise ValueError(f"Non-physical predicted step time T_pred={t_pred:.1f} us for N={nt}")
         q_pred = b_local * 1e6 / t_pred
         tps = nt * q_pred
         band_str = ""
         if has_band:
-            q_cands = []
-            for s1 in (-se_prev, se_prev):
-                for s2 in (-se_max, se_max):
-                    tp1 = b_local * 1e6 / (q_prev * (1.0 + s1))
-                    tp2 = b_local * 1e6 / (q_max * (1.0 + s2))
-                    ac = ((tp2 - tp1) - b_shape * (n_max - n_prev)) / df_fit
-                    q_cands.append(b_local * 1e6 / (tp2 + ac * (f(nt) - f(n_max)) + d_lin))
-            half_pct = (max(q_cands) - min(q_cands)) / (2.0 * q_pred) * 100.0
-            band_str = f" |   ±{half_pct:5.2f}%"
+            se_t = math.sqrt(((1.0 + lam) * t_max * se_max) ** 2 + (lam * t_prev * se_prev) ** 2)
+            se_pct = (se_t / t_pred) * 100.0
+            band_str = f" |    ±{se_pct:5.2f}%"
         print(f"  {nt:8d} | {d_str:+10.1f} us | {d_lin:+8.1f} us | {t_pred:12.1f} | {q_pred:16.2f} | {tps:12.1f}{band_str}")
 
 

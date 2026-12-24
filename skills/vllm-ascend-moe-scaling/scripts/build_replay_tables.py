@@ -169,10 +169,20 @@ def main() -> None:
     ap.add_argument("--e-local", type=int, default=16, help="Per-card routed experts of target / proxy runs")
     ap.add_argument("--top-k", type=int, default=6, help="MoE top-k")
     ap.add_argument("--skip-steps", type=int, default=0, help="Additional initial steps to skip inside saved trace")
-    ap.add_argument("--max-steps", type=int, default=300, help="Max replay steps to pack")
+    ap.add_argument("--max-steps", type=int, default=300, help="Required replay steps to pack (default: 300)")
+    ap.add_argument("--allow-short", action="store_true", help="Allow building fewer than --max-steps when traces are short")
     ap.add_argument("--ep-sizes", default="8,4,2", help="Comma-separated proxy EP sizes (e.g. 4,2 for 4->32 or 8,4,2 for 8->32)")
     ap.add_argument("--seed", type=int, default=2026, help="Deterministic RNG seed")
     args = ap.parse_args()
+
+    assert args.full_experts % args.e_local == 0, "full_experts must be divisible by e_local"
+    n_blocks = args.full_experts // args.e_local
+    expected_b_target = n_blocks * args.b_local
+    if args.rec_ranks * args.nt_rec != expected_b_target:
+        raise ValueError(
+            f"Conservation mismatch: rec_ranks*nt_rec ({args.rec_ranks}*{args.nt_rec}={args.rec_ranks*args.nt_rec}) "
+            f"!= N_target*b_local ({n_blocks}*{args.b_local}={expected_b_target})"
+        )
 
     t0 = time.perf_counter()
     os.makedirs(args.out_dir, exist_ok=True)
@@ -186,7 +196,13 @@ def main() -> None:
     num_layers = len(layer_ids)
     min_steps = min(rank_data[r][l].shape[0] for r in range(args.rec_ranks) for l in layer_ids)
     start = min(args.skip_steps, max(0, min_steps - 16))
-    steps_to_use = min(args.max_steps, min_steps - start)
+    avail_steps = min_steps - start
+    if avail_steps < args.max_steps and not args.allow_short:
+        raise RuntimeError(
+            f"Short trace detected: min_steps={min_steps} (available={avail_steps}) < requested --max-steps={args.max_steps}. "
+            f"Check whether all {args.rec_ranks} recording ranks finished cleanly, or pass --allow-short to override."
+        )
+    steps_to_use = min(args.max_steps, avail_steps)
     print(
         f"Loaded {num_layers} layers across {args.rec_ranks} rank(s), min_steps={min_steps}, "
         f"using settled window [{start}, {start + steps_to_use}) => T={steps_to_use}",
@@ -194,6 +210,12 @@ def main() -> None:
     )
 
     ep_sizes = [int(x) for x in args.ep_sizes.split(",") if x.strip()]
+    for ep in ep_sizes:
+        if ep * args.e_local <= args.top_k:
+            raise ValueError(
+                f"Degenerate proxy scale ep={ep}: E_sub={ep*args.e_local} <= top_k={args.top_k}. "
+                f"Proxy must satisfy ep * e_local > top_k so routing does not degenerate to 100% activation."
+            )
     if args.force_check_dir:
         build_force_check(
             args.force_check_dir,
@@ -205,8 +227,6 @@ def main() -> None:
             layer_ids=layer_ids,
         )
 
-    assert args.full_experts % args.e_local == 0, "full_experts must be divisible by e_local"
-    n_blocks = args.full_experts // args.e_local
     all_hists = np.zeros((num_layers, steps_to_use, args.full_experts), dtype=np.int32)
     full_k_list, full_std_list, full_max_list = [], [], []
     mid_li = num_layers // 2

@@ -37,9 +37,11 @@ Given target cluster `(N_target, E_target, B_target)` (under `DP = EP = N`, `TP 
 
 | Local Cards `N_avail` | Supported Targets | Replay Proxy Runs `(N_prev, N_max)` | Cropped Expert Counts to Build | 20-Step Profiling Scales (`b_shape`) |
 |---|---|---|---|---|
-| **8 cards** *(highest precision)* | `8->16`, `8->32`, `8->64` | **`R4`, `R8`** | `8*E_local`, `4*E_local`, `2*E_local` | **`DP2`, `DP4`, `DP8`** |
-| **4 cards** | `4->16`, `4->32`, `4->64` | **`R2`, `R4`** | `4*E_local`, `3*E_local` *(opt)*, `2*E_local` | **`DP2`, `DP3`, `DP4`** *(3-pt fit preferred; `DP2/DP4` also supported)* |
+| **8 cards** *(recommended)* | `8->16`, `8->32`, `8->64` *(must satisfy `4*E_local > top_k`)* | **`R4`, `R8`** | `8*E_local`, `4*E_local`, `2*E_local` | **`DP2`, `DP4`, `DP8`** |
+| **4 cards** | `4->16`, `4->32` *(must satisfy `2*E_local > top_k`; e.g., `256e/Top-8` at `4->64` degenerates because `2*4 == 8`)* | **`R2`, `R4`** | `4*E_local`, `3*E_local` *(opt)*, `2*E_local` | **`DP2`, `DP3`, `DP4`** *(3-pt fit preferred; `DP2/DP4` also supported)* |
 
+> **Per-target conservation rule**: for a fixed model (`E_target`), each `N_target` has its own `E_local = E_target / N_target` (e.g., `256e`: `16e/card` for 16 cards vs `8e/card` for 32 cards). Build separate cropped weights & replay runs per `N_target` — do NOT extrapolate across multiple `N_target` values for the same fixed model from a single `E_local`.
+>
 > **Never skip Routing Replay.** Unreplayed cropped models distort `GroupedMatmul` HBM reads in either direction (routing collapse on high-`E_local` models like `DS-V4`, or expert over-activation on low-`E_local` / high-`top_k` models like `GLM-5.3`).
 
 ---
@@ -145,6 +147,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 scripts/build_replay_tables.py \
 Run **both** `R_prev` and `R_max` with target-precision cropped weights (`E_prev`, `E_max`), `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`, `--no-enable-prefix-caching`, and **mandatory `--api-server-count 1`** (prevents `SO_REUSEPORT` multi-API DP load imbalance when `B_local` is small):
 
 ```bash
+unset VLLM_ASCEND_RECORD_ROUTING_DIR
 export VLLM_ASCEND_REPLAY_ROUTING_DIR=<WORK_DIR>/replay
 # Launch vllm serve <WORK_DIR>/weights/E<E_sub> \
 #   --api-server-count 1 --data-parallel-size <N> --tensor-parallel-size 1 \
@@ -158,7 +161,7 @@ export VLLM_ASCEND_REPLAY_ROUTING_DIR=<WORK_DIR>/replay
   python3 scripts/parse_steady_tps.py \
     --server-log <WORK_DIR>/runs/R<N>/server.log \
     --client-log <WORK_DIR>/runs/R<N>/client.log \
-    --b-local <B_local>
+    --b-local <B_local> --num-cards <N>
   ```
 - **Acceptance gates (must PASS)**: `0` failures, `0` KV preemptions, `0` prefix cache hits, `max_tail < 5%`, `CV < 1.5%`. Record the pure-decode `Q_steady` for `R_prev` and `R_max`.
 
@@ -178,7 +181,7 @@ Never enable profiler during formal throughput benchmarks. For each Profiling sc
 Run [extract_b_shape.py](./scripts/extract_b_shape.py) — zero hardcoded op names, auto-detects every local operator whose tensor shape scales linearly with `N`:
 
 ```bash
-# Example: 8-card host predicting 16 / 32 / 64 cards
+# Example: 8-card host predicting a specific N_target (e.g. 32 cards, where E_local = E_target / 32)
 python3 scripts/extract_b_shape.py \
   --dp 2=<WORK_DIR>/prof/DP2 \
   --dp 4=<WORK_DIR>/prof/DP4 \
@@ -187,9 +190,9 @@ python3 scripts/extract_b_shape.py \
   --b-local <B_local> \
   --q-prev 4=<Q_steady_R4> \
   --q-max 8=<Q_steady_R8> \
-  --target-dp 16,32,64
+  --target-dp <N_TARGET>
 
-# Example: 4-card host predicting 16 / 32 / 64 cards
+# Example: 4-card host predicting a specific N_target (e.g. 32 cards, where 2*E_local > top_k)
 python3 scripts/extract_b_shape.py \
   --dp 2=<WORK_DIR>/prof/DP2 \
   --dp 3=<WORK_DIR>/prof/DP3 \
@@ -198,7 +201,7 @@ python3 scripts/extract_b_shape.py \
   --b-local <B_local> \
   --q-prev 2=<Q_steady_R2> \
   --q-max 4=<Q_steady_R4> \
-  --target-dp 16,32,64
+  --target-dp <N_TARGET>
 ```
 
 ### Final Report Checklist

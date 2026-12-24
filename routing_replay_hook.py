@@ -68,7 +68,7 @@ def _get_layer_idx(module) -> int:
                 idx = int(m.group(1))
                 _LAYER_ID_MAP[mid] = idx
                 return idx
-    idx = len(_LAYER_ID_MAP)
+    idx = max(_LAYER_ID_MAP.values(), default=-1) + 1
     _LAYER_ID_MAP[mid] = idx
     return idx
 
@@ -306,10 +306,11 @@ def _replay_topk(module, topk_ids: torch.Tensor, num_logical_experts: int) -> to
 
     if nt == _REPLAY_NT and top_k == _REPLAY_TOP_K and view is not None:
         return view
-    if _REPLAY_STRICT and view is None and nt == _REPLAY_NT:
+    if _REPLAY_STRICT and nt == _REPLAY_NT:
         raise RuntimeError(
-            f"[ROUTING_REPLAY] Strict mode layer mismatch: layer_idx={layer_idx} not in replay table "
-            f"(available={min(_ACTIVE_LAYER_VIEWS)}..{max(_ACTIVE_LAYER_VIEWS)})."
+            f"[ROUTING_REPLAY] Strict mode mismatch at layer={layer_idx}: "
+            f"seen (nt={nt}, top_k={top_k}, layer_present={view is not None}) "
+            f"vs table (nt={_REPLAY_NT}, top_k={_REPLAY_TOP_K})."
         )
     return topk_ids
 

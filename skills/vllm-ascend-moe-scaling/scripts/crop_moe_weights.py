@@ -34,9 +34,11 @@ EXPERT_COUNT_KEYS = (
 
 PER_EXPERT_RE = re.compile(r"^(.*\.layers\.(\d+)\..*\.experts)\.(\d+)\.(.+)$")
 ROUTER_KEY_RE = re.compile(
-    r"^.*\.layers\.(\d+)\..*(?:gate|router)\.(?:weight|bias|e_score_correction_bias|weight_scale|weight_scale_inv)$"
+    r"^.*\.layers\.(\d+)\.(?!.*self_attn)(?!.*attn)(?!.*shared_expert).*(?:gate|router)\.(?:weight|bias|e_score_correction_bias|weight_scale|weight_scale_inv)$"
 )
-STACKED_EXPERT_RE = re.compile(r"^.*\.layers\.(\d+)\..*\.experts\.([^.]+)$")
+STACKED_EXPERT_RE = re.compile(
+    r"^.*\.layers\.(\d+)\..*\.experts\.(?:[A-Za-z0-9_]+(?:\.(?:weight|bias|weight_scale|weight_scale_inv|scale))?)$"
+)
 
 
 def detect_expert_key_and_count(cfg: dict) -> Tuple[str, int]:

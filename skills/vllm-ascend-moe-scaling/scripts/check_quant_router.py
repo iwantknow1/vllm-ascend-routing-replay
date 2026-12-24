@@ -115,6 +115,7 @@ def main() -> None:
         t_wmap = load_index(args.target_dir)
         t_tensors = read_tensors(args.target_dir, sampled_gates + sampled_biases, t_wmap)
         align_ok = True
+        compared_gates = 0
         for k in sampled_biases:
             if k in q_tensors and k in t_tensors:
                 qb = q_tensors[k].float().numpy().tobytes()
@@ -128,6 +129,7 @@ def main() -> None:
                 print(f"  [BIAS] {k}: max_abs_diff={diff:.3e} sha256=({hq} vs {ht}) {'OK' if ok_b else 'FAIL'}")
         for k in sampled_gates[:3]:
             if k in q_tensors and k in t_tensors:
+                compared_gates += 1
                 if q_tensors[k].shape != t_tensors[k].shape:
                     align_ok = False
                     print(f"  [GATE-CMP] {k}: shape mismatch {tuple(q_tensors[k].shape)} != {tuple(t_tensors[k].shape)} FAIL")
@@ -138,11 +140,14 @@ def main() -> None:
                 cos = torch.nn.functional.cosine_similarity(
                     q_tensors[k].float().flatten(), t_tensors[k].float().flatten(), dim=0
                 ).item()
-                ok_g = rel <= args.max_norm_rel_diff
+                ok_g = (rel <= args.max_norm_rel_diff) and (cos > -0.5)
                 if not ok_g:
                     align_ok = False
-                note = "exact/near-exact" if cos > 0.99 else "rotated (e.g. QuaRot) — OK if row norms match"
+                note = "exact/near-exact" if cos > 0.99 else ("SIGN-INVERTED" if cos <= -0.5 else "rotated (e.g. QuaRot) — OK if row norms match")
                 print(f"  [GATE-CMP] {k}: cos={cos:.4f}, mean_row_norm_rel_diff={rel:.4e} ({note}) {'OK' if ok_g else 'FAIL'}")
+        if compared_gates == 0:
+            print("\n[FAIL] 0 router gate keys matched in --target-dir (possible key naming mismatch)!")
+            raise SystemExit(2)
         if not align_ok:
             print("\n[FAIL] Quantized router weights/biases diverge beyond tolerance from target checkpoint!")
             raise SystemExit(2)
