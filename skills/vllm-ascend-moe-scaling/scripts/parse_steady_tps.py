@@ -67,31 +67,56 @@ def parse_server_log(path: str, b_local: int, trim_frac: float = 0.05) -> Tuple[
     return core, info
 
 
-def parse_client_log(path: str, min_nt: int = 256) -> List[dict]:
+def parse_client_log(path: str, min_nt: int = 256, num_cards: int = 1) -> List[dict]:
     records = []
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
-            m = CLIENT_END_RE.search(line)
-            if not m:
-                continue
-            try:
-                rec = json.loads(m.group(1))
-            except json.JSONDecodeError:
-                continue
-            if int(rec.get("nt", 0)) >= min_nt:
-                records.append(rec)
+        text = f.read()
+    # Support standard `vllm bench serve --save-result` JSON files as well as END {...} logs
+    stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            obj = json.loads(stripped)
+            if "output_throughput" in obj:
+                out_toks = int(obj.get("total_output_tokens", 0))
+                comp = max(1, int(obj.get("completed", 1)))
+                nt_est = out_toks // comp if out_toks else min_nt
+                if nt_est >= min_nt:
+                    records.append({
+                        "Q": float(obj["output_throughput"]) / max(1, num_cards),
+                        "nt": nt_est,
+                        "tail": 0.0,
+                        "failed": int(obj.get("failed", 0)),
+                        "preemptions_delta": 0.0,
+                        "prefix_cache_hits_delta": 0.0,
+                    })
+                return records
+        except json.JSONDecodeError:
+            pass
+    for line in text.splitlines():
+        m = CLIENT_END_RE.search(line)
+        if not m:
+            continue
+        try:
+            rec = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
+        if int(rec.get("nt", 0)) >= min_nt:
+            records.append(rec)
     return records
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Extract steady decode throughput Q_steady and quality gates.")
     ap.add_argument("--server-log", action="append", default=[], help="vLLM server log path (repeatable)")
-    ap.add_argument("--client-log", default="", help="Optional client benchmark log with END {...} lines")
+    ap.add_argument("--client-log", action="append", default=[], help="Optional client log (END {...}) or vllm bench serve JSON (repeatable)")
     ap.add_argument("--b-local", type=int, required=True, help="Expected per-card decode concurrency B_local")
+    ap.add_argument("--num-cards", type=int, default=1, help="Card count N (used to convert total output_throughput from vllm bench JSON to per-card Q)")
     ap.add_argument("--min-nt", type=int, default=256, help="Minimum output tokens to exclude warmup runs (default: 256)")
+    ap.add_argument("--max-cv", type=float, default=1.5, help="Maximum allowed multi-seed CV%% gate (default: 1.5)")
     args = ap.parse_args()
 
     all_steady: List[float] = []
+    gates_ok = True
     for sp in args.server_log:
         core, info = parse_server_log(sp, args.b_local)
         all_steady.extend(core)
@@ -104,8 +129,9 @@ def main() -> None:
             )
         else:
             print(
-                f"[SERVER] {sp} | WARN: 0 steady ticks matched (b_local={args.b_local}, running_hist={info['running_hist']})"
+                f"[SERVER] {sp} | [GATE FAIL] 0 steady ticks matched (b_local={args.b_local}, running_hist={info['running_hist']})"
             )
+            gates_ok = False
 
     if len(args.server_log) > 1 and all_steady:
         mean_all = statistics.mean(all_steady)
@@ -114,24 +140,30 @@ def main() -> None:
             f"T_step={args.b_local * 1e6 / mean_all:.1f} us)"
         )
 
-    gates_ok = True
     if args.client_log:
-        recs = parse_client_log(args.client_log, min_nt=args.min_nt)
+        recs = []
+        for cp in args.client_log:
+            recs.extend(parse_client_log(cp, min_nt=args.min_nt, num_cards=args.num_cards))
         if not recs:
-            print(f"[CLIENT] {args.client_log} | WARN: no formal runs with nt>={args.min_nt}")
+            print(f"[CLIENT] {args.client_log} | [GATE FAIL] no formal runs parsed with nt>={args.min_nt}")
+            gates_ok = False
         else:
             qs = [float(r["Q"]) for r in recs]
             tails = [float(r.get("tail", 0.0)) for r in recs]
+            fails = sum(int(r.get("failed", 0)) for r in recs)
             preempts = sum(float(r.get("preemptions_delta", 0.0)) for r in recs)
             cache_hits = sum(float(r.get("prefix_cache_hits_delta", 0.0)) for r in recs)
             mean_q = statistics.mean(qs)
             cv = (statistics.stdev(qs) / mean_q * 100.0) if len(qs) > 1 else 0.0
             max_tail = max(tails) * 100.0
             print(
-                f"[CLIENT] {args.client_log} | seeds={len(recs)} | Q_E2E={mean_q:.2f} tok/s/card "
+                f"[CLIENT] seeds={len(recs)} | Q_E2E={mean_q:.2f} tok/s/card "
                 f"({[round(x, 2) for x in qs]}, CV={cv:.2f}%) | max_tail={max_tail:.3f}% | "
-                f"preempt={preempts:.0f} | cache_hits={cache_hits:.0f}"
+                f"failed={fails} | preempt={preempts:.0f} | cache_hits={cache_hits:.0f}"
             )
+            if fails > 0:
+                print("  [GATE FAIL] Non-zero failed requests detected!")
+                gates_ok = False
             if preempts > 0:
                 print("  [GATE FAIL] Non-zero KV preemptions detected! Lower --gpu-memory-utilization / check KV headroom.")
                 gates_ok = False
@@ -140,12 +172,13 @@ def main() -> None:
                 gates_ok = False
             if max_tail > 5.0:
                 print(
-                    "  [GATE WARN] Severe tail spread (>5%)! Likely SO_REUSEPORT multi-API-server DP imbalance. "
+                    "  [GATE FAIL] Severe tail spread (>5%)! Likely SO_REUSEPORT multi-API-server DP imbalance. "
                     "Re-run with --api-server-count 1."
                 )
                 gates_ok = False
-            if cv > 1.5:
-                print("  [GATE WARN] Multi-seed CV > 1.5%; check background NPU contention or thermal throttling.")
+            if cv > args.max_cv:
+                print(f"  [GATE FAIL] Multi-seed CV ({cv:.2f}%) > {args.max_cv:.2f}%; check background NPU contention or thermal throttling.")
+                gates_ok = False
 
     if gates_ok:
         print("[GATES] PASS")

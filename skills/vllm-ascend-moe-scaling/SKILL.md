@@ -18,10 +18,10 @@ Core scaling law:
 ```text
 T(N) = T_0 + a * sqrt(ln N) + b_shape * N
 ```
-- `a * sqrt(ln N)`: cross-card EP synchronization straggler wait (`E[max(X_1..X_N)] ~ sqrt(2 ln N)`), solved live from two local Routing Replay scales `(N_prev, N_max)`.
+- `a * sqrt(ln N)`: cross-card EP synchronization straggler wait (`E[max(X_1..X_N)] ~ sqrt(2 ln N)`), empirically absorbing sublinear `DispatchV3`/collective sync overhead; solved live from two local Routing Replay scales `(N_prev, N_max)`.
 - `b_shape * N`: local linear-shape compute/buffer overhead (e.g., static MC2 `expand_x` buffer ops, Router Gate projection, TopK), auto-extracted from single-node 20-step Profiling CSVs with zero hardcoded op names.
 
-See [scaling_methodology.md](./references/scaling_methodology.md) for theoretical derivations, boundary conditions, and empirical validation on `DeepSeek-V4.0-Flash` (`8->16`: `+0.38%`, `4->16`: `+0.19%`) and `GLM-5.3` 744B (`W4A8_MXFP` recording, `4k->16k`, `8->32`: `-0.28%`, `4->32`: `+0.82%`).
+See [scaling_methodology.md](./references/scaling_methodology.md) for theoretical derivations, boundary conditions, and empirical validation on `DeepSeek-V4.0-Flash` (`8->16`: `+0.57%`) and `GLM-5.3` 744B (`W4A8_MXFP` recording, `4k->16k`, `8->32`: `-0.28%`). *(Single-node 4-card `4->16` / `4->32` proxies are also supported below; note 4-card hosts have higher extrapolation leverage and should use 3-point `DP2/3/4` Profiling + 3 seeds.)*
 
 ---
 
@@ -97,7 +97,7 @@ python3 scripts/check_quant_router.py \
 Proceed only if it prints `[PASS]`.
 
 ### 2.3 Settled Recording Window (Never Run Full Long Output)
-Set `VLLM_ASCEND_RECORD_TARGET_TOKENS = B_target / DP_rec` (exact decode tokens per DP rank) and stop immediately once `rank=0 record DONE` prints:
+Set `VLLM_ASCEND_RECORD_TARGET_TOKENS = B_target / DP_rec` (exact decode tokens per DP rank) and stop ONLY once `ALL ranks (<DP_rec>/<DP_rec>) record DONE` prints (ensures every DP rank has flushed all 300 steps cleanly):
 
 - `1k->4k`: `VLLM_ASCEND_RECORD_SKIP_STEPS=1200`, `VLLM_ASCEND_RECORD_MAX_STEPS=300` (under slow CPU Offload, `500–800` skip is acceptable with `< 1%` error).
 - `4k->16k` / `4k->32k`: `VLLM_ASCEND_RECORD_SKIP_STEPS=4500`, `VLLM_ASCEND_RECORD_MAX_STEPS=300` (avoids `<1500`-step prompt-transition skew).

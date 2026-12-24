@@ -30,17 +30,20 @@ import sys
 from typing import Dict, List, Optional, Tuple
 
 DEFAULT_COMM_KEYWORDS = (
-    "MoeDistributeCombine",
-    "MoeDistributeDispatch",
-    "Hcom",
-    "AlltoAll",
-    "AllReduce",
-    "AllGather",
-    "ReduceScatter",
+    "moedistributecombine",
+    "moedistributedispatch",
+    "hcom",
+    "alltoall",
+    "allreduce",
+    "allgather",
+    "reducescatter",
+    "mc2",
 )
 
 DEFAULT_SPARSE_EXPERT_KEYWORDS = (
-    "GroupedMatmul",
+    "groupedmatmul",
+    "moegmm",
+    "fusedmoe",
 )
 
 
@@ -69,17 +72,16 @@ def resolve_csvs(path_spec: str) -> List[str]:
     if os.path.isfile(path_spec):
         return [path_spec]
     if os.path.isdir(path_spec):
-        found = sorted(
-            glob.glob(
-                os.path.join(path_spec, "**", "ASCEND_PROFILER_OUTPUT", "kernel_details.csv"),
-                recursive=True,
-            )
-        )
-        if found:
-            return found
-        return sorted(
-            glob.glob(os.path.join(path_spec, "**", "kernel_details.csv"), recursive=True)
-        )
+        for pat in (
+            os.path.join(path_spec, "**", "ASCEND_PROFILER_OUTPUT", "kernel_details.csv"),
+            os.path.join(path_spec, "**", "kernel_details.csv"),
+            os.path.join(path_spec, "**", "mindstudio_profiler_output", "op_summary_*.csv"),
+            os.path.join(path_spec, "**", "op_summary_*.csv"),
+        ):
+            found = sorted(glob.glob(pat, recursive=True))
+            if found:
+                return found
+        return []
     return sorted(glob.glob(path_spec, recursive=True))
 
 
@@ -146,19 +148,29 @@ def extract_b_shape(
     if len(dps) < 2:
         raise ValueError("Need at least 2 DP scales (recommended: DP2, DP4, DP8).")
 
-    stats: Dict[int, Dict[Tuple[str, Tuple], Tuple[float, float]]] = {}
+    raw_per_rank: Dict[int, Dict[Tuple[str, Tuple], Tuple[float, float]]] = {}
+    csv_counts: Dict[int, int] = {}
     for dp in dps:
         csvs = resolve_csvs(dp_specs[dp])
         if not csvs:
-            raise FileNotFoundError(f"No kernel_details.csv found for DP={dp}: {dp_specs[dp]}")
+            raise FileNotFoundError(
+                f"No kernel_details.csv or op_summary_*.csv found for DP={dp}: {dp_specs[dp]}"
+            )
         agg: Dict[Tuple[str, Tuple], List[float]] = {}
         for fp in csvs:
             with open(fp, "r", encoding="utf-8", errors="ignore") as f:
-                for row in csv.DictReader(f):
-                    op = (row.get("Type") or "").strip()
+                reader = csv.DictReader(f)
+                cols = set(reader.fieldnames or [])
+                op_col = "Type" if "Type" in cols else "OP Type"
+                dur_col = "Duration(us)" if "Duration(us)" in cols else "Task Duration(us)"
+                for row in reader:
+                    op = (row.get(op_col) or "").strip()
                     if not op:
                         continue
-                    dur = float(row.get("Duration(us)") or 0.0)
+                    try:
+                        dur = float(row.get(dur_col) or 0.0)
+                    except ValueError:
+                        continue
                     sig = (
                         parse_shape_str(row.get("Input Shapes", "")),
                         parse_shape_str(row.get("Output Shapes", "")),
@@ -168,10 +180,46 @@ def extract_b_shape(
                         agg[key] = [0.0, 0.0]
                     agg[key][0] += dur
                     agg[key][1] += 1.0
-        denom = float(steps * len(csvs))
-        stats[dp] = {k: (v[0] / denom, v[1] / denom) for k, v in agg.items()}
+        nr = float(len(csvs))
+        csv_counts[dp] = len(csvs)
+        raw_per_rank[dp] = {k: (v[0] / nr, v[1] / nr) for k, v in agg.items()}
+
+    # Auto-normalize relative step counts across DP scales using shape-invariant ops
+    dp0 = dps[0]
+    eff_steps: Dict[int, float] = {dp0: float(steps)}
+    shared_keys = set(raw_per_rank[dp0].keys())
+    for dp in dps[1:]:
+        shared_keys &= set(raw_per_rank[dp].keys())
+    for dp in dps[1:]:
+        ratios = []
+        for k in shared_keys:
+            c0 = raw_per_rank[dp0][k][1]
+            ck = raw_per_rank[dp][k][1]
+            if c0 >= steps and ck > 0:
+                ratios.append(ck / c0)
+        if ratios:
+            ratios.sort()
+            med_ratio = ratios[len(ratios) // 2]
+            inferred = steps * med_ratio
+            if abs(med_ratio - 1.0) > 0.03:
+                print(
+                    f"[WARN] DP{dp} recorded ~{inferred:.1f} steps vs DP{dp0}={steps} steps "
+                    f"(median invariant-op count ratio={med_ratio:.3f}); normalizing DP{dp} by {inferred:.2f} steps.",
+                    flush=True,
+                )
+                eff_steps[dp] = inferred
+            else:
+                eff_steps[dp] = float(steps)
+        else:
+            eff_steps[dp] = float(steps)
+
+    stats: Dict[int, Dict[Tuple[str, Tuple], Tuple[float, float]]] = {}
+    for dp in dps:
+        st = eff_steps[dp]
+        stats[dp] = {k: (v[0] / st, v[1] / st) for k, v in raw_per_rank[dp].items()}
         print(
-            f"[PROF] DP{dp:<2d}: {len(csvs):2d} rank CSV(s), {len(stats[dp]):3d} unique (op, shape) signatures",
+            f"[PROF] DP{dp:<2d}: {csv_counts[dp]:2d} rank CSV(s), eff_steps={st:5.1f}, "
+            f"{len(stats[dp]):3d} unique (op, shape) signatures",
             flush=True,
         )
 
@@ -182,7 +230,6 @@ def extract_b_shape(
         for (op, sig), val in stats[dp].items():
             by_op[dp].setdefault(op, []).append((sig, val))
 
-    dp0 = dps[0]
     detected = []
     for op, entries0 in sorted(by_op[dp0].items()):
         for sig0, (dur0, cnt0) in entries0:
@@ -202,15 +249,25 @@ def extract_b_shape(
                     ok = False
                     break
                 cands.sort(key=lambda x: abs(x[3] - cnt0))
-                tmpl = cands[0][0]
-                matched[dp] = cands[0][1:]
+                best = cands[0]
+                if abs(best[3] - cnt0) > max(1.5, 0.12 * cnt0):
+                    print(
+                        f"[INFO] Skipping {op} at DP{dp} due to call-count mismatch "
+                        f"(DP{dp0}={cnt0:.1f} vs DP{dp}={best[3]:.1f}; possible shape collision with another layer).",
+                        flush=True,
+                    )
+                    ok = False
+                    break
+                tmpl = best[0]
+                matched[dp] = best[1:]
             if ok and tmpl is not None:
                 durs = [matched[dp][1] for dp in dps]
                 cnts = [matched[dp][2] for dp in dps]
                 slope, _, r2 = ols_fit([float(d) for d in dps], durs)
-                if any(k in op for k in comm_keywords):
+                op_low = op.lower()
+                if any(k.lower() in op_low for k in comm_keywords):
                     cat = "COMM"
-                elif any(k in op for k in sparse_keywords):
+                elif any(k.lower() in op_low for k in sparse_keywords):
                     cat = "SPARSE_EXPERT"
                 else:
                     cat = "LOCAL_LINEAR"
@@ -238,6 +295,11 @@ def extract_b_shape(
     print("-" * 112)
     t_str = " -> ".join(f"{t:7.1f}" for t in totals)
     print(f"{'TOTAL LOCAL_LINEAR':30s} |       | {t_str:>28s} | {b_shape:+7.2f} us/c | R^2(N)={r2_tot:.4f}")
+    if b_shape < 0:
+        print(
+            "[WARN] Extracted b_shape < 0! Check Profiling step counts, thermal jitter, or shape collisions.",
+            flush=True,
+        )
 
     if show_excluded and excl_ops:
         print(f"\n=== Excluded non-local-linear ops ({len(excl_ops)} matched) ===")
@@ -265,6 +327,9 @@ def run_prediction(
     n_max: int,
     q_max: float,
     targets: List[int],
+    cv_prev: float = 0.0,
+    cv_max: float = 0.0,
+    seeds: int = 3,
 ) -> None:
     t_prev = b_local * 1e6 / q_prev
     t_max = b_local * 1e6 / q_max
@@ -277,15 +342,30 @@ def run_prediction(
     print(f"  Inputs: B_local={b_local}, R{n_prev}={q_prev:.2f} tok/s/card (T={t_prev:.1f} us), "
           f"R{n_max}={q_max:.2f} tok/s/card (T={t_max:.1f} us)")
     print(f"  Params: b_shape = {b_shape:.2f} us/card | a = {a:.1f} us/unit-sqrt(ln N)")
-    print(f"\n  {'Target N':>8s} | {'dT_straggler':>13s} | {'dT_linear':>11s} | {'T_pred (us)':>12s} | {'Q_pred (tok/s/c)':>16s} | {'Cluster TPS':>12s}")
-    print("  " + "-" * 86)
+    has_band = (cv_prev > 0.0 or cv_max > 0.0) and seeds > 0
+    hdr_band = " | {'1-SE Band':>12s}" if has_band else ""
+    print(f"\n  {'Target N':>8s} | {'dT_straggler':>13s} | {'dT_linear':>11s} | {'T_pred (us)':>12s} | {'Q_pred (tok/s/c)':>16s} | {'Cluster TPS':>12s}" + (" |    1-SE Band" if has_band else ""))
+    print("  " + "-" * (101 if has_band else 86))
+    se_prev = (cv_prev / 100.0) / math.sqrt(seeds) if has_band else 0.0
+    se_max = (cv_max / 100.0) / math.sqrt(seeds) if has_band else 0.0
     for nt in targets:
         d_str = a * (f(nt) - f(n_max))
         d_lin = b_shape * (nt - n_max)
         t_pred = t_max + d_str + d_lin
         q_pred = b_local * 1e6 / t_pred
         tps = nt * q_pred
-        print(f"  {nt:8d} | {d_str:+10.1f} us | {d_lin:+8.1f} us | {t_pred:12.1f} | {q_pred:16.2f} | {tps:12.1f}")
+        band_str = ""
+        if has_band:
+            q_cands = []
+            for s1 in (-se_prev, se_prev):
+                for s2 in (-se_max, se_max):
+                    tp1 = b_local * 1e6 / (q_prev * (1.0 + s1))
+                    tp2 = b_local * 1e6 / (q_max * (1.0 + s2))
+                    ac = ((tp2 - tp1) - b_shape * (n_max - n_prev)) / df_fit
+                    q_cands.append(b_local * 1e6 / (tp2 + ac * (f(nt) - f(n_max)) + d_lin))
+            half_pct = (max(q_cands) - min(q_cands)) / (2.0 * q_pred) * 100.0
+            band_str = f" |   ±{half_pct:5.2f}%"
+        print(f"  {nt:8d} | {d_str:+10.1f} us | {d_lin:+8.1f} us | {t_pred:12.1f} | {q_pred:16.2f} | {tps:12.1f}{band_str}")
 
 
 def main() -> None:
@@ -296,17 +376,22 @@ def main() -> None:
         "--dp",
         action="append",
         default=[],
-        help="Repeatable DP=PATH mapping to profiling dir or kernel_details.csv (e.g. --dp 2=./prof/DP2 --dp 4=./prof/DP4 --dp 8=./prof/DP8)",
+        help="Repeatable DP=PATH mapping to profiling dir or kernel_details.csv / op_summary_*.csv",
     )
-    p.add_argument("--steps", type=int, default=20, help="Number of profiled decode steps (default: 20)")
+    p.add_argument("--steps", type=int, default=20, help="Expected profiled decode steps at smallest DP (default: 20)")
     p.add_argument("--b-shape", type=float, default=None, help="Skip CSV scan and use a known b_shape (us/card)")
     p.add_argument("--show-excluded", action="store_true", help="Also print excluded COMM and SPARSE_EXPERT ops")
+    p.add_argument("--extra-exclude", type=str, default="", help="Comma-separated extra case-insensitive op substrings to exclude from LOCAL_LINEAR")
     p.add_argument("--b-local", type=float, default=None, help="Per-card decode batch size B_local for prediction")
     p.add_argument("--q-prev", type=str, default=None, help="Smaller replay point as N=Q_steady (e.g. 4=100.46)")
     p.add_argument("--q-max", type=str, default=None, help="Largest single-node replay point as N=Q_steady (e.g. 8=98.01)")
+    p.add_argument("--cv-prev", type=float, default=0.0, help="Optional multi-seed CV%% of q-prev for 1-SE uncertainty band")
+    p.add_argument("--cv-max", type=float, default=0.0, help="Optional multi-seed CV%% of q-max for 1-SE uncertainty band")
+    p.add_argument("--seeds", type=int, default=3, help="Number of benchmark seeds for 1-SE band (default: 3)")
     p.add_argument("--target-dp", type=str, default=None, help="Comma-separated target card counts (e.g. 16,32,64)")
     args = p.parse_args()
 
+    extra_excl = tuple(x.strip().lower() for x in args.extra_exclude.split(",") if x.strip())
     if args.b_shape is not None:
         b_shape = args.b_shape
     elif args.dp:
@@ -317,7 +402,7 @@ def main() -> None:
         b_shape = extract_b_shape(
             dp_specs,
             steps=args.steps,
-            comm_keywords=DEFAULT_COMM_KEYWORDS,
+            comm_keywords=DEFAULT_COMM_KEYWORDS + extra_excl,
             sparse_keywords=DEFAULT_SPARSE_EXPERT_KEYWORDS,
             show_excluded=args.show_excluded,
         )
@@ -330,7 +415,10 @@ def main() -> None:
         n_prev, q_prev = parse_kv_pair(args.q_prev)
         n_max, q_max = parse_kv_pair(args.q_max)
         targets = [int(x.strip()) for x in args.target_dp.split(",") if x.strip()]
-        run_prediction(b_shape, args.b_local, n_prev, q_prev, n_max, q_max, targets)
+        run_prediction(
+            b_shape, args.b_local, n_prev, q_prev, n_max, q_max, targets,
+            cv_prev=args.cv_prev, cv_max=args.cv_max, seeds=args.seeds,
+        )
 
 
 if __name__ == "__main__":

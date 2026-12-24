@@ -29,8 +29,9 @@ _RECORD_MAX_STEPS = int(os.environ.get("VLLM_ASCEND_RECORD_MAX_STEPS", "300"))
 _RECORD_FLUSH_EVERY = int(os.environ.get("VLLM_ASCEND_RECORD_FLUSH_EVERY", "150"))
 
 _REPLAY_DIR = os.environ.get("VLLM_ASCEND_REPLAY_ROUTING_DIR", "").strip()
+_REPLAY_STRICT = os.environ.get("VLLM_ASCEND_REPLAY_STRICT", "0").strip().lower() in ("1", "true", "yes")
 
-_LAYER_RE = re.compile(r"layers\.(\d+)\.")
+_LAYER_RE = re.compile(r"(?:layers|blocks|h)\.(\d+)\.")
 _LAYER_ID_MAP: dict[int, int] = {}
 
 # Recording state (supports arbitrary MoE layer IDs, e.g. 0..42 or 3..77)
@@ -178,13 +179,30 @@ def _record_topk(module, topk_ids: torch.Tensor, num_logical_experts: int) -> No
     elif len(buf) == _RECORD_MAX_STEPS and layer_idx == max_l:
         if all(len(_REC_BUF.get((nt, l), [])) >= _RECORD_MAX_STEPS for l in nt_layers):
             _flush_recorded()
-            if _REC_META.get("rec_rank", 0) == 0 and not _REC_DONE_LOGGED:
+            rec_rank = _REC_META.get("rec_rank", 0)
+            rec_size = _REC_META.get("rec_size", 1)
+            done_marker = os.path.join(_RECORD_DIR, f"nt{nt}_rank{rec_rank}.done")
+            try:
+                with open(done_marker, "w", encoding="utf-8") as mf:
+                    mf.write(f"rank={rec_rank} steps={_RECORD_MAX_STEPS} layers={len(nt_layers)}\n")
+            except OSError:
+                pass
+            if not _REC_DONE_LOGGED:
                 _REC_DONE_LOGGED = True
                 print(
-                    f"[ROUTING_REPLAY] rank=0 record DONE nt={nt} skip={_RECORD_SKIP_STEPS} "
-                    f"recorded={_RECORD_MAX_STEPS} layers={len(nt_layers)} ({min_l}..{max_l})",
+                    f"[ROUTING_REPLAY] rank={rec_rank}/{rec_size} record DONE nt={nt} "
+                    f"skip={_RECORD_SKIP_STEPS} recorded={_RECORD_MAX_STEPS} layers={len(nt_layers)} ({min_l}..{max_l})",
                     flush=True,
                 )
+                done_ranks = [
+                    r for r in range(rec_size)
+                    if os.path.exists(os.path.join(_RECORD_DIR, f"nt{nt}_rank{r}.done"))
+                ]
+                if len(done_ranks) == rec_size:
+                    print(
+                        f"[ROUTING_REPLAY] ALL ranks ({rec_size}/{rec_size}) record DONE nt={nt} — safe to stop server.",
+                        flush=True,
+                    )
 
 
 def _init_replay_buffers(
@@ -278,9 +296,21 @@ def _replay_topk(module, topk_ids: torch.Tensor, num_logical_experts: int) -> to
             f"[ROUTING_REPLAY] rank=0 layer={layer_idx} seen nt={nt} top_k={top_k} dtype={topk_ids.dtype} hit={hit}",
             flush=True,
         )
+        if not hit and (view is None or nt <= max(16, 2 * _REPLAY_NT)):
+            print(
+                f"[ROUTING_REPLAY][WARN] Replay MISS at layer={layer_idx}: seen (nt={nt}, top_k={top_k}, "
+                f"layer_present={view is not None}) vs table (nt={_REPLAY_NT}, top_k={_REPLAY_TOP_K}). "
+                f"Check ACLGraph batch padding or layer numbering!",
+                flush=True,
+            )
 
     if nt == _REPLAY_NT and top_k == _REPLAY_TOP_K and view is not None:
         return view
+    if _REPLAY_STRICT and view is None and nt == _REPLAY_NT:
+        raise RuntimeError(
+            f"[ROUTING_REPLAY] Strict mode layer mismatch: layer_idx={layer_idx} not in replay table "
+            f"(available={min(_ACTIVE_LAYER_VIEWS)}..{max(_ACTIVE_LAYER_VIEWS)})."
+        )
     return topk_ids
 
 
