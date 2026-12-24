@@ -1,6 +1,6 @@
 # vLLM-Ascend MoE 模型「以小验大」推理性能评估与方法指南
 
-> - **环境配套**：Ascend A5（单卡 144 GiB，单机 8 卡 / 同柜双机 16 卡 / 同柜四机 32 卡），`vLLM 0.34.0` + `vLLM-Ascend releases/v0.34.0` + `CANN 9.3.0`
+> - **环境配套**：Ascend A5（单卡 144 GiB），`vLLM 0.34.0` + `vLLM-Ascend releases/v0.34.0` + `CANN 9.3.0`
 > - **验证模型与场景**：
 >   1. `DeepSeek-V4.0-Flash` BF16（256 专家，Top-6）：`1k->4k`，每卡并发 8，单机 8 卡推同柜双机 16 卡；
 >   2. `GLM-5.3` BF16（256 专家，Top-8）：`4k->16k`，每卡并发 4，单机 8 卡（`W4A8_MXFP` 录轨）盲推同柜四机 32 卡。
