@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Build structure-preserving Routing Replay tables from full-model real traces.
 
+Supports ANY recording topology (rec_ranks = 1, 2, 4, 8 — e.g. DP=1+TP=4 CPU Offload,
+DP=4 4-bit, DP=8 8-bit/BF16) and ANY proxy EP scale list (e.g. --ep-sizes 4,2 for 4->32
+or --ep-sizes 8,4,2 for 8->16 / 8->32).
+
 Key design guarantees:
 1. Fixed-per-layer block selection (preserves temporal L2 cache locality across decode steps).
 2. Unbiased sample std matching (ddof=1) so K_active and cross-card load variance match the full model
-   across all target proxy sizes (e.g., ep=2, 4, 8, 16, 32).
+   across all target proxy sizes.
 3. Active-preserving count adjustment (never alters 0-token cold expert count) + exact Gale-Ryser
    min-degree packing guaranteeing strictly unique top_k expert IDs per token.
-4. Optional --force-check-dir generates an exact round-robin force_eplb table to verify zero hook overhead.
+4. Built-in trace health check detecting degenerate/collapsed quantized recordings.
 """
 import argparse
 import os
@@ -123,20 +127,50 @@ def select_best_fixed_blocks(
     return best_blocks
 
 
+def check_trace_health(mid_cat: np.ndarray, layer_id: int) -> None:
+    """Check token routing diversity and step-to-step repetition to catch collapsed quantized runs."""
+    t_steps, b_total, _ = mid_cat.shape
+    uniq_counts = []
+    repeat_rates = []
+    for t in range(t_steps):
+        rows = {tuple(sorted(r.tolist())) for r in mid_cat[t]}
+        uniq_counts.append(len(rows))
+        if t + 1 < t_steps:
+            same = sum(
+                1
+                for i in range(b_total)
+                if np.array_equal(np.sort(mid_cat[t, i]), np.sort(mid_cat[t + 1, i]))
+            )
+            repeat_rates.append(same / b_total)
+    mean_uniq = float(np.mean(uniq_counts))
+    mean_rep = float(np.mean(repeat_rates)) * 100.0 if repeat_rates else 0.0
+    print(
+        f"TRACE HEALTH (mid layer={layer_id}): unique_patterns={mean_uniq:.1f}/{b_total}, "
+        f"exact_same_t+1={mean_rep:.2f}%",
+        flush=True,
+    )
+    if mean_uniq < 0.5 * b_total or mean_rep > 25.0:
+        print(
+            "[WARN] Recorded routing shows low diversity or high repetition — "
+            "check whether quantized generation collapsed or prompts were identical!",
+            flush=True,
+        )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build structure-preserving MoE Routing Replay tables.")
     ap.add_argument("--trace-dir", required=True, help="Directory with nt<N>_rank<R>.pt recorded from full model")
     ap.add_argument("--out-dir", required=True, help="Output directory for ep<N>_e<E>_rank<R>.pt replay tables")
     ap.add_argument("--force-check-dir", default="", help="Optional output dir for force_eplb zero-overhead control")
-    ap.add_argument("--rec-ranks", type=int, default=8, help="Number of ranks used during full-model recording")
-    ap.add_argument("--nt-rec", type=int, default=16, help="Tokens per rank recorded on full model (rec_ranks * nt_rec = B_target)")
+    ap.add_argument("--rec-ranks", type=int, default=8, help="Number of DP ranks used during recording (1, 2, 4, or 8)")
+    ap.add_argument("--nt-rec", type=int, default=16, help="Tokens per DP rank recorded on full model (rec_ranks * nt_rec = B_target)")
     ap.add_argument("--full-experts", type=int, default=256, help="Total routed experts in full model")
     ap.add_argument("--b-local", type=int, default=8, help="Per-card decode batch size of target / proxy runs")
     ap.add_argument("--e-local", type=int, default=16, help="Per-card routed experts of target / proxy runs")
     ap.add_argument("--top-k", type=int, default=6, help="MoE top-k")
-    ap.add_argument("--skip-steps", type=int, default=140, help="Initial decode steps to skip (avoid prompt-transition spike)")
-    ap.add_argument("--max-steps", type=int, default=256, help="Max replay steps to pack")
-    ap.add_argument("--ep-sizes", default="8,4,2", help="Comma-separated proxy EP sizes to generate")
+    ap.add_argument("--skip-steps", type=int, default=0, help="Additional initial steps to skip inside saved trace")
+    ap.add_argument("--max-steps", type=int, default=300, help="Max replay steps to pack")
+    ap.add_argument("--ep-sizes", default="8,4,2", help="Comma-separated proxy EP sizes (e.g. 4,2 for 4->32 or 8,4,2 for 8->32)")
     ap.add_argument("--seed", type=int, default=2026, help="Deterministic RNG seed")
     args = ap.parse_args()
 
@@ -154,7 +188,7 @@ def main() -> None:
     start = min(args.skip_steps, max(0, min_steps - 16))
     steps_to_use = min(args.max_steps, min_steps - start)
     print(
-        f"Loaded {num_layers} layers across {args.rec_ranks} ranks, min_steps={min_steps}, "
+        f"Loaded {num_layers} layers across {args.rec_ranks} rank(s), min_steps={min_steps}, "
         f"using settled window [{start}, {start + steps_to_use}) => T={steps_to_use}",
         flush=True,
     )
@@ -167,17 +201,20 @@ def main() -> None:
             e_local=args.e_local,
             b_local=args.b_local,
             top_k=args.top_k,
-            num_steps=256,
+            num_steps=min(256, steps_to_use),
             layer_ids=layer_ids,
         )
 
-    assert args.full_experts % args.e_local == 0
+    assert args.full_experts % args.e_local == 0, "full_experts must be divisible by e_local"
     n_blocks = args.full_experts // args.e_local
     all_hists = np.zeros((num_layers, steps_to_use, args.full_experts), dtype=np.int32)
     full_k_list, full_std_list, full_max_list = [], [], []
+    mid_li = num_layers // 2
 
     for li, l in enumerate(layer_ids):
         cat = torch.cat([rank_data[r][l][start : start + steps_to_use] for r in range(args.rec_ranks)], dim=1).numpy()
+        if li == mid_li:
+            check_trace_health(cat, l)
         for t in range(steps_to_use):
             h = np.bincount(cat[t].ravel(), minlength=args.full_experts)
             all_hists[li, t] = h
@@ -188,7 +225,7 @@ def main() -> None:
             full_max_list.append(bs.max())
 
     print(
-        f"FULL MODEL STATS (E={args.full_experts}, {args.e_local}e/card): "
+        f"FULL MODEL STATS (E={args.full_experts}, {args.e_local}e/card, N_target={n_blocks}): "
         f"K_active={np.mean(full_k_list):.2f}/{args.e_local}, "
         f"card_std(ddof=1)={np.mean(full_std_list):.2f}, max_card={np.mean(full_max_list):.2f}",
         flush=True,
