@@ -21,7 +21,7 @@ T(N) = T_0 + a * sqrt(ln N) + b_shape * N
 - `a * sqrt(ln N)`: cross-card EP synchronization straggler wait (`E[max(X_1..X_N)] ~ sqrt(2 ln N)`), solved live from two local Routing Replay scales `(N_prev, N_max)`.
 - `b_shape * N`: local linear-shape compute/buffer overhead (e.g., static MC2 `expand_x` buffer ops, Router Gate projection, TopK), auto-extracted from single-node 20-step Profiling CSVs with zero hardcoded op names.
 
-See [scaling_methodology.md](./references/scaling_methodology.md) for theoretical derivations, boundary conditions, and empirical validation on `DeepSeek-V4.0-Flash` (`8->16`: `+0.38%`) and `GLM-5.3` 744B (`8->32`, 4-bit recording, `4k->16k`: `-0.28%`).
+See [scaling_methodology.md](./references/scaling_methodology.md) for theoretical derivations, boundary conditions, and empirical validation on `DeepSeek-V4.0-Flash` (`8->16`: `+0.38%`, `4->16`: `+0.19%`) and `GLM-5.3` 744B (`W4A8_MXFP` recording, `4k->16k`, `8->32`: `-0.28%`, `4->32`: `+0.82%`).
 
 ---
 
@@ -207,7 +207,7 @@ Always report to the user:
 2. Auto-detected `LOCAL_LINEAR` operator list, `b_shape (us/card)`, `R^2(N)`, and `CombineV3` `R^2(sqrt(ln N))` (from `--show-excluded`).
 3. Measured `R_prev` / `R_max` steady `Q_steady` (with CV% and 0-preempt/0-cache verification) and solved `a`.
 4. Predicted `T_pred (us/step)`, per-card `Q_pred (tok/s/card)`, and cluster `TPS_pred (tok/s)` for `N_target`.
-5. **Domain boundary note**: valid within the same high-speed interconnect domain (e.g., same-rack Ascend A5 UB supernode). If crossing into a slower inter-rack/RoCE fabric, check `min(CombineV3)` across 2 racks and add any fixed network floor jump `Δ_net` to `T_pred`.
+5. **Domain boundary note**: valid within the same high-speed interconnect domain (e.g., same-rack Ascend A5 UB supernode + MC2) under latency-dominated decode concurrency (`B_local = 4–16`, `0.4–1.6 MB/layer`). If crossing into a slower inter-rack/RoCE/IB fabric, or entering bandwidth-bound regimes (per-card `B_local >= 64–128` or Prefill where per-layer traffic reaches `10 MB+`), check `min(CombineV3)` at the smallest cross-node/cross-rack scale and add any fixed network floor jump `Δ_net` to `T_pred`.
 
 ---
 
