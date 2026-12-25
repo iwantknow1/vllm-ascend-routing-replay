@@ -102,13 +102,13 @@
 设某层第 $i$ 张卡的耗时为随机变量 $X_i$（ $i = 1, \dots, N$ ），平均值 $\mu$ 已算进固定底耗时 $T_0$，波动幅度（标准差）为 $\sigma$。全集群等最慢卡多出来的时间，就是这 $N$ 张卡里的最大值超出平均值的期望：
 
 $$
-\Delta T_{\text{layer}}(N) = \mathbb{E}\!\left[\max(X_1, X_2, \dots, X_N)\right] - \mu
+\Delta T_{\text{layer}}(N) = \mathbb{E}\left[\max(X_1, X_2, \dots, X_N)\right] - \mu
 $$
 
 概率论中的经典极值规律表明， $N$ 个近似正态分布的随机耗时里取最大值，其超出均值的期望按 $\sqrt{2\ln N}$ 增长：
 
 $$
-\mathbb{E}\!\left[\max(X_1, \dots, X_N)\right] - \mu \approx \sigma\sqrt{2\ln N}
+\mathbb{E}\left[\max(X_1, \dots, X_N)\right] - \mu \approx \sigma\sqrt{2\ln N}
 $$
 
 把所有 MoE 层累加，常数部分并入模型专属系数 $a$，就得到 $a\sqrt{\ln N}$。这个形式有两个自然特点：单卡 $N = 1$ 时 $\sqrt{\ln 1} = 0$（没有跨卡等待）；卡数基数越大，再翻倍碰出更极端慢卡的边际增量越缓。这与 `CombineV3` 的实测数据吻合： $\sqrt{\ln N}$ 四点拟合达到 $R^2 = 0.9987$，仅用单机 2/4/8 卡推 16 卡误差仅 **`+32.2 us`**。
@@ -213,7 +213,7 @@ flowchart LR
 4. **反解系数 $a$ 并外推目标卡数 $N_{\text{target}}$（脚本 `extract_b_shape.py` 一键完成）**：将单机 `R4 / R8` 稳态吞吐与目标卡数传入 `extract_b_shape.py`，脚本会自动联立两档耗时抵消 $T_0$、反解系数 $a$，并直接输出目标集群的单卡吞吐 $Q_{\text{pred}} = B_{\text{local}} \times 10^6 / T_{\text{pred}}$ 与总吞吐 $N_{\text{target}} \times Q_{\text{pred}}$：
 
 $$
-a = \frac{T_R(8) - T_R(4) - 4 b_{\text{shape}}}{\sqrt{\ln 8} - \sqrt{\ln 4}}, \qquad T_{\text{pred}}(N_{\text{target}}) = T_R(8) + a\!\left(\sqrt{\ln N_{\text{target}}} - \sqrt{\ln 8}\right) + b_{\text{shape}}(N_{\text{target}} - 8)
+a = \frac{T_R(8) - T_R(4) - 4 b_{\text{shape}}}{\sqrt{\ln 8} - \sqrt{\ln 4}}, \qquad T_{\text{pred}}(N_{\text{target}}) = T_R(8) + a\left(\sqrt{\ln N_{\text{target}}} - \sqrt{\ln 8}\right) + b_{\text{shape}}(N_{\text{target}} - 8)
 $$
 
 **代入算例（`DeepSeek-V4.0-Flash` 单机 8 卡推双机 16 卡，每卡并发 $B_{\text{local}} = 8$ ）**：
